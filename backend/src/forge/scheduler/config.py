@@ -9,6 +9,7 @@ class SchedulerConfig:
     consumer_name: str = "scheduler-1"
     pending_min_idle_ms: int = 60_000
     worker_heartbeat_timeout_seconds: int = 30
+    delivery_timeout_seconds: float = 10.0
 
     @classmethod
     def from_env(cls) -> "SchedulerConfig":
@@ -35,6 +36,12 @@ class SchedulerConfig:
                         "FORGE_WORKER_HEARTBEAT_TIMEOUT_SECONDS",
                         cls.worker_heartbeat_timeout_seconds,
                     ),
+                )
+            ),
+            delivery_timeout_seconds=float(
+                os.getenv(
+                    "FORGE_SCHEDULER_DELIVERY_TIMEOUT_SECONDS",
+                    cls.delivery_timeout_seconds,
                 )
             ),
         )

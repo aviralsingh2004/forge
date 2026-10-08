@@ -13,6 +13,7 @@ class WorkerRegister(BaseModel):
     memory_capacity_mb: int = Field(ge=0)
     gpu_capacity: int = Field(ge=0)
     capabilities: list[str] = Field(default_factory=list)
+    address: str | None = None
 
 
 class WorkerResponse(BaseModel):
@@ -29,6 +30,7 @@ class WorkerResponse(BaseModel):
     last_heartbeat_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    address: str | None = None
 
 
 class WorkerHeartbeatRequest(BaseModel):

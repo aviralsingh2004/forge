@@ -26,6 +26,8 @@ def test_worker_config_defaults() -> None:
     assert config.heartbeat_interval_seconds == 10.0
     assert config.host == "0.0.0.0"
     assert config.port == 8001
+    assert config.address is None
+    assert config.advertised_address == "http://127.0.0.1:8001"
 
 
 def test_worker_config_from_env_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -40,6 +42,7 @@ def test_worker_config_from_env_defaults(monkeypatch: pytest.MonkeyPatch) -> Non
         "WORKER_HEARTBEAT_INTERVAL_SECONDS",
         "WORKER_HOST",
         "WORKER_PORT",
+        "WORKER_ADDRESS",
     ):
         monkeypatch.delenv(env_var, raising=False)
 
@@ -55,6 +58,8 @@ def test_worker_config_from_env_defaults(monkeypatch: pytest.MonkeyPatch) -> Non
     assert config.heartbeat_interval_seconds == 10.0
     assert config.host == "0.0.0.0"
     assert config.port == 8001
+    assert config.address is None
+    assert config.advertised_address == "http://127.0.0.1:8001"
 
 
 def test_worker_config_from_env_custom(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -118,6 +123,47 @@ def test_worker_config_to_registration() -> None:
     assert registration.gpu_capacity == 1
     assert registration.capabilities == ["docker", "gpu"]
     assert isinstance(registration.capabilities, list)
+    assert registration.address == "http://127.0.0.1:8001"
+
+
+def test_worker_config_address_resolution_explicit() -> None:
+    config = WorkerConfig(
+        host="0.0.0.0",
+        port=8001,
+        address="https://worker-node.corp.internal:443",
+    )
+    assert config.address == "https://worker-node.corp.internal:443"
+    assert config.advertised_address == "https://worker-node.corp.internal:443"
+    registration = config.to_registration()
+    assert registration.address == "https://worker-node.corp.internal:443"
+
+
+def test_worker_config_address_resolution_wildcard_fallback() -> None:
+    config = WorkerConfig(host="0.0.0.0", port=9000)
+    assert config.address is None
+    assert config.advertised_address == "http://127.0.0.1:9000"
+    registration = config.to_registration()
+    assert registration.address == "http://127.0.0.1:9000"
+
+
+def test_worker_config_address_resolution_normal_host_fallback() -> None:
+    config = WorkerConfig(host="10.0.1.25", port=8080)
+    assert config.address is None
+    assert config.advertised_address == "http://10.0.1.25:8080"
+    registration = config.to_registration()
+    assert registration.address == "http://10.0.1.25:8080"
+
+
+def test_worker_config_from_env_worker_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WORKER_HOST", "0.0.0.0")
+    monkeypatch.setenv("WORKER_PORT", "8001")
+    monkeypatch.setenv("WORKER_ADDRESS", "http://worker-override:8001")
+
+    config = WorkerConfig.from_env()
+
+    assert config.address == "http://worker-override:8001"
+    assert config.advertised_address == "http://worker-override:8001"
+    assert config.to_registration().address == "http://worker-override:8001"
 
 
 @pytest.mark.asyncio

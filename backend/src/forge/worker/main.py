@@ -25,6 +25,15 @@ class WorkerConfig:
     heartbeat_interval_seconds: float = 10.0
     host: str = "0.0.0.0"
     port: int = 8001
+    address: str | None = None
+
+    @property
+    def advertised_address(self) -> str:
+        if self.address is not None:
+            return self.address
+        if self.host == "0.0.0.0":
+            return f"http://127.0.0.1:{self.port}"
+        return f"http://{self.host}:{self.port}"
 
     @classmethod
     def from_env(cls) -> "WorkerConfig":
@@ -47,6 +56,7 @@ class WorkerConfig:
             ),
             host=os.getenv("WORKER_HOST", "0.0.0.0"),
             port=int(os.getenv("WORKER_PORT", "8001")),
+            address=os.getenv("WORKER_ADDRESS"),
         )
 
     def to_registration(self) -> WorkerRegistration:
@@ -57,6 +67,7 @@ class WorkerConfig:
             memory_capacity_mb=self.memory_capacity_mb,
             gpu_capacity=self.gpu_capacity,
             capabilities=list(self.capabilities),
+            address=self.advertised_address,
         )
 
 

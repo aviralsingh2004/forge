@@ -102,6 +102,7 @@ class Worker(TimestampMixin, Base):
     gpu_capacity: Mapped[int] = mapped_column(Integer, nullable=False)
     capabilities: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    address: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     attempts: Mapped[list["Attempt"]] = relationship(back_populates="worker")
     assignments: Mapped[list["Assignment"]] = relationship(back_populates="worker")

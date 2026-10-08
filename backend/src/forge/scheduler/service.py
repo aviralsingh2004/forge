@@ -3,7 +3,7 @@ from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from forge.db.models import (
     Assignment,
@@ -18,6 +18,7 @@ from forge.db.models import (
     Worker,
     WorkerStatus,
 )
+from forge.scheduler.delivery import AssignmentDeliveryClient
 
 
 class Scheduler:
@@ -25,9 +26,11 @@ class Scheduler:
         self,
         session: AsyncSession,
         heartbeat_timeout_seconds: int = 30,
+        delivery_client: AssignmentDeliveryClient | None = None,
     ) -> None:
         self.session = session
         self.heartbeat_timeout_seconds = heartbeat_timeout_seconds
+        self.delivery_client = delivery_client
 
     async def get_next_job(self) -> Job | None:
         result = await self.session.execute(
@@ -233,7 +236,16 @@ class Scheduler:
         )
         self.session.add(job_event)
 
+        worker_address = locked_worker.address
+        assignment_id = assignment.id
+
         await self.session.commit()
+
+        if self.delivery_client is not None:
+            await self.delivery_client.deliver(
+                worker_address,
+                assignment_id,
+            )
 
         return assignment
 
@@ -252,13 +264,26 @@ class Scheduler:
 
         return await self.schedule_job(job, worker)
 
+    async def get_job_assignment(self, job_id: UUID) -> Assignment | None:
+        result = await self.session.execute(
+            select(Assignment)
+            .join(Attempt, Assignment.attempt_id == Attempt.id)
+            .where(Attempt.job_id == job_id)
+            .options(joinedload(Assignment.worker))
+            .order_by(Attempt.attempt_number.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
     async def schedule_event_job(self, job_id: UUID) -> Assignment | None:
         """Schedule the specific job referenced by a Redis scheduling event.
 
         Returns:
             Assignment   — job was QUEUED and a worker was found; scheduling completed.
-            None         — job is no longer QUEUED (already handled); caller may ACK
-                           the event safely.
+                           Or job was already ASSIGNED and existing assignment was redelivered
+                           (or already delivered).
+            None         — job is in a terminal or obsolete state (or QUEUED with no eligible worker);
+                           caller may ACK the event safely.
 
         Raises:
             ValueError   — job_id does not exist in the database.
@@ -270,11 +295,32 @@ class Scheduler:
         if job is None:
             raise ValueError(f"Job {job_id} not found")
 
-        if job.status != JobStatus.QUEUED:
-            # Event is obsolete — job was already scheduled (or cancelled/failed).
-            # Return None so the caller can ACK the Redis message safely.
+        if job.status == JobStatus.ASSIGNED:
+            # Case 2: Job is already ASSIGNED because a previous scheduler committed.
+            # Locate existing committed Assignment and redeliver if delivery has not completed.
+            existing_assignment = await self.get_job_assignment(job.id)
+            if existing_assignment is not None and isinstance(existing_assignment, Assignment):
+                if existing_assignment.status == AssignmentStatus.CREATED:
+                    worker_address = (
+                        existing_assignment.worker.address
+                        if existing_assignment.worker is not None
+                        else None
+                    )
+                    assignment_id = existing_assignment.id
+                    if self.delivery_client is not None:
+                        await self.delivery_client.deliver(
+                            worker_address,
+                            assignment_id,
+                        )
+                return existing_assignment
             return None
 
+        if job.status != JobStatus.QUEUED:
+            # Case 3: Job is in a terminal or obsolete state (e.g. RUNNING, SUCCEEDED, FAILED, CANCELLED).
+            # Event is obsolete — return None so caller can ACK the Redis message safely.
+            return None
+
+        # Case 1: Job is QUEUED — normal scheduling.
         workers = await self.get_ready_workers()
         eligible_workers = self.filter_workers(job, workers)
         worker = self.select_worker(job, eligible_workers)

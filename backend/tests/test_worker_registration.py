@@ -77,6 +77,41 @@ async def test_register_posts_registration_and_returns_response(
             "memory_capacity_mb": 16384,
             "gpu_capacity": 1,
             "capabilities": ["docker", "python"],
+            "address": None,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_register_posts_registration_with_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registration = WorkerRegistration(
+        name="worker-1",
+        version="0.1.0",
+        cpu_capacity=8,
+        memory_capacity_mb=16384,
+        gpu_capacity=1,
+        capabilities=["docker", "python"],
+        address="http://worker-node.internal:8001",
+    )
+    payload = {"worker_id": "worker-id", "status": "REGISTERING", "address": "http://worker-node.internal:8001"}
+    client = AsyncClientContext(response_for(payload))
+    monkeypatch.setattr("forge.worker.registration.httpx.AsyncClient", lambda: client)
+
+    result = await WorkerRegistrar("http://forge.test").register(registration)
+
+    assert result == payload
+    client.post.assert_awaited_once_with(
+        "http://forge.test/api/v1/workers/register",
+        json={
+            "name": "worker-1",
+            "version": "0.1.0",
+            "cpu_capacity": 8,
+            "memory_capacity_mb": 16384,
+            "gpu_capacity": 1,
+            "capabilities": ["docker", "python"],
+            "address": "http://worker-node.internal:8001",
         },
     )
 

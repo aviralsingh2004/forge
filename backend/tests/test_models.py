@@ -23,3 +23,11 @@ def test_scheduler_indexes_are_registered() -> None:
     assert "ix_reservations_active_worker" in names("reservations")
     assert "uq_reservations_active_attempt" in names("reservations")
     assert "ix_outbox_unpublished_created" in names("outbox_events")
+
+
+def test_worker_address_column_is_registered() -> None:
+    worker_table = Base.metadata.tables["workers"]
+    assert "address" in worker_table.columns
+    address_col = worker_table.columns["address"]
+    assert address_col.nullable is True
+    assert getattr(address_col.type, "length", None) == 255

@@ -33,6 +33,7 @@ async def register_worker(
         memory_capacity_mb=worker_data.memory_capacity_mb,
         gpu_capacity=worker_data.gpu_capacity,
         capabilities=worker_data.capabilities,
+        address=worker_data.address,
     )
 
     session.add(worker)

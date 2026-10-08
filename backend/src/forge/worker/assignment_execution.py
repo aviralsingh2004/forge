@@ -1,5 +1,7 @@
 from uuid import UUID
 
+import httpx
+
 from forge.worker.assignment import AssignmentHandler
 from forge.worker.assignment_details import AssignmentDetailsClient
 from forge.worker.executor.base import ExecutionResult
@@ -25,7 +27,14 @@ class AssignmentExecutor:
 
         request = self.request_builder.build(details)
 
-        await self.assignment_handler.acknowledge(assignment_id)
+        try:
+            await self.assignment_handler.acknowledge(assignment_id)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 409:
+                # Already acknowledged by a previous delivery attempt — continue.
+                pass
+            else:
+                raise
 
         return await self.lifecycle.execute(
             attempt_id=details.attempt_id,

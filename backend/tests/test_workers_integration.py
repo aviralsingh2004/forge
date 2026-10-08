@@ -147,6 +147,7 @@ async def test_register_worker_persists_worker(clean_database: None) -> None:
         assert response_data[field] == value
     assert response_data["status"] == WorkerStatus.REGISTERING.value
     assert response_data["last_heartbeat_at"] is None
+    assert response_data["address"] is None
 
     async with AsyncSessionFactory() as verification_session:
         worker = await verification_session.get(Worker, worker_id)
@@ -159,6 +160,30 @@ async def test_register_worker_persists_worker(clean_database: None) -> None:
     assert worker.gpu_capacity == payload["gpu_capacity"]
     assert worker.capabilities == payload["capabilities"]
     assert worker.status == WorkerStatus.REGISTERING
+    assert worker.address is None
+
+
+@pytest.mark.asyncio
+async def test_register_worker_with_address_persists_and_returns_address(clean_database: None) -> None:
+    payload = _worker_payload("address-worker")
+    payload["address"] = "http://192.168.1.50:8001"
+    app.dependency_overrides[get_session] = _session_override
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/workers/register", json=payload)
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 201
+    response_data = response.json()
+    worker_id = UUID(response_data["id"])
+    assert response_data["address"] == "http://192.168.1.50:8001"
+
+    async with AsyncSessionFactory() as verification_session:
+        worker = await verification_session.get(Worker, worker_id)
+
+    assert worker is not None
+    assert worker.address == "http://192.168.1.50:8001"
 
 
 @pytest.mark.asyncio

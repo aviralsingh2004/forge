@@ -11,6 +11,7 @@ class WorkerRegistration:
     memory_capacity_mb: int
     gpu_capacity: int
     capabilities: list[str]
+    address: str | None = None
 
 
 class WorkerRegistrar:
@@ -28,6 +29,7 @@ class WorkerRegistrar:
                     "memory_capacity_mb": registration.memory_capacity_mb,
                     "gpu_capacity": registration.gpu_capacity,
                     "capabilities": registration.capabilities,
+                    "address": registration.address,
                 },
             )
             response.raise_for_status()

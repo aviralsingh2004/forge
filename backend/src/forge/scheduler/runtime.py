@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from forge.scheduler.config import SchedulerConfig
 from forge.scheduler.consumer import SchedulerEventConsumer
+from forge.scheduler.delivery import AssignmentDeliveryClient
 from forge.scheduler.processor import SchedulerEventProcessor
 from forge.scheduler.runner import SchedulerRunner
 from forge.scheduler.service import Scheduler
@@ -12,10 +13,17 @@ def create_scheduler(
     session: AsyncSession,
     redis: Redis,
     config: SchedulerConfig,
+    delivery_client: AssignmentDeliveryClient | None = None,
 ) -> SchedulerRunner:
+    if delivery_client is None:
+        delivery_client = AssignmentDeliveryClient(
+            timeout_seconds=config.delivery_timeout_seconds,
+        )
+
     scheduler = Scheduler(
         session=session,
         heartbeat_timeout_seconds=config.worker_heartbeat_timeout_seconds,
+        delivery_client=delivery_client,
     )
 
     consumer = SchedulerEventConsumer(

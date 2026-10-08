@@ -1,3 +1,4 @@
+import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, FastAPI
@@ -17,7 +18,7 @@ def create_worker_router(worker: Worker) -> APIRouter:
     async def deliver_assignment(
         assignment: AssignmentDeliveryRequest,
     ) -> dict[str, str]:
-        await worker.execute_assignment(assignment.assignment_id)
+        asyncio.create_task(worker.execute_assignment(assignment.assignment_id))
 
         return {"status": "accepted"}
 
