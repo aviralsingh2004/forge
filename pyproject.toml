@@ -35,6 +35,13 @@ packages = ["backend/src/forge"]
 addopts = "-ra"
 testpaths = ["backend/tests"]
 pythonpath = ["backend/src"]
+markers = [
+    "unit: isolated unit or mocked-infrastructure test",
+    "integration: requires isolated external infrastructure",
+    "postgres: requires isolated PostgreSQL",
+    "redis: requires isolated Redis",
+    "docker: requires explicitly enabled Docker execution",
+]
 
 [tool.ruff]
 line-length = 100

@@ -1,6 +1,4 @@
-import subprocess
-import sys
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -16,24 +14,8 @@ from forge.db.session import AsyncSessionFactory
 from forge.messaging.redis_streams import RedisStreams, SchedulingEvent
 from forge.outbox.publisher import OutboxPublisher
 from forge.outbox.service import add_outbox_event, scheduling_event_payload
-
-
-@pytest.fixture(scope="module")
-def migrated_database() -> Generator[None, None, None]:
-    database_url = get_settings().async_database_url
-    sync_url = database_url.replace("+psycopg", "")
-    check = subprocess.run(
-        [sys.executable, "-m", "alembic", "-x", f"sqlalchemy.url={sync_url}", "current"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if check.returncode != 0:
-        pytest.skip("PostgreSQL is not reachable or Alembic is unavailable")
-
-    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
-    yield
-    subprocess.run([sys.executable, "-m", "alembic", "downgrade", "base"], check=True)
+from forge_test_db import validate_session
+from forge_test_redis import GuardedRedis, cleanup_stream
 
 
 @pytest_asyncio.fixture
@@ -43,32 +25,35 @@ async def session(migrated_database: None) -> AsyncGenerator[AsyncSession, None]
             yield db_session
         finally:
             await db_session.rollback()
+            await validate_session(db_session)
             await db_session.execute(delete(OutboxEvent))
             await db_session.execute(delete(Job))
             await db_session.commit()
 
 
 @pytest_asyncio.fixture
-async def redis_streams(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[RedisStreams, None]:
+async def redis_streams(monkeypatch: pytest.MonkeyPatch, pytestconfig) -> AsyncGenerator[RedisStreams, None]:
     suffix = uuid4().hex
-    monkeypatch.setenv("REDIS_STREAM_NAME", f"forge:scheduling:test:{suffix}")
-    monkeypatch.setenv("REDIS_CONSUMER_GROUP", f"scheduler-group:test:{suffix}")
+    stream_name = f"forge:scheduling:test:{suffix}"
+    group_name = f"scheduler-group:test:{suffix}"
+    with monkeypatch.context() as changes:
+        changes.setenv("REDIS_STREAM_NAME", stream_name)
+        changes.setenv("REDIS_CONSUMER_GROUP", group_name)
+        get_settings.cache_clear()
+        streams = RedisStreams()
+        try:
+            streams.client = GuardedRedis(get_settings(), stream_name, group_name, pytestconfig.getoption("--forge-mode"))
+            await streams.client.ping()
+            yield streams
+        finally:
+            try:
+                if streams.client is not None:
+                    await cleanup_stream(streams.client, stream_name, stream_name)
+            finally:
+                await streams.close()
+                get_settings.cache_clear()
     get_settings.cache_clear()
 
-    streams = RedisStreams()
-    await streams.connect()
-    if not await streams.health_check():
-        await streams.close()
-        get_settings.cache_clear()
-        pytest.skip("Redis is not reachable")
-
-    try:
-        yield streams
-    finally:
-        if streams.client is not None:
-            await streams.client.delete(get_settings().redis_stream_name)
-        await streams.close()
-        get_settings.cache_clear()
 
 
 def _job(job_id: UUID) -> Job:
@@ -177,16 +162,17 @@ async def test_rollback_removes_business_record_and_outbox_event(session: AsyncS
 async def test_add_outbox_event_does_not_publish_to_redis(
     session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
+    pytestconfig,
 ) -> None:
     stream_name = f"forge:scheduling:test:{uuid4().hex}"
+    group_name = f"scheduler-group:test:{uuid4().hex}"
     monkeypatch.setenv("REDIS_STREAM_NAME", stream_name)
     get_settings.cache_clear()
 
     streams = RedisStreams()
-    await streams.connect()
+    streams.client = GuardedRedis(get_settings(), stream_name, group_name, pytestconfig.getoption("--forge-mode"))
     try:
-        if not await streams.health_check():
-            pytest.skip("Redis is not reachable")
+        await streams.client.ping()
 
         job_id = uuid4()
         scheduling_event = _scheduling_event(job_id)
@@ -201,10 +187,12 @@ async def test_add_outbox_event_does_not_publish_to_redis(
         assert streams.client is not None
         assert await streams.client.exists(stream_name) == 0
     finally:
-        if streams.client is not None:
-            await streams.client.delete(stream_name)
-        await streams.close()
-        get_settings.cache_clear()
+        try:
+            if streams.client is not None:
+                await cleanup_stream(streams.client, stream_name, stream_name)
+        finally:
+            await streams.close()
+            get_settings.cache_clear()
 
 
 @pytest.mark.asyncio

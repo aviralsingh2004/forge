@@ -5,12 +5,11 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from redis import asyncio as aioredis
 from redis.asyncio import Redis
 
 from forge.db.config import get_settings
 from forge.scheduler.consumer import SchedulerEventConsumer
-
+from forge_test_redis import GuardedRedis, cleanup_stream
 
 # ---------------------------------------------------------------------------
 # Unit Tests (Mock Redis)
@@ -362,25 +361,24 @@ async def test_consume_stale_pending_propagates_redis_exception(
 
 
 @pytest_asyncio.fixture
-async def real_redis_client() -> AsyncGenerator[Redis, None]:
-    settings = get_settings()
-    client: Redis = aioredis.from_url(settings.redis_url, decode_responses=True)
+async def real_redis_client(pytestconfig) -> AsyncGenerator[Redis, None]:
+    stream_name = "forge:test:stream:" + uuid4().hex
+    group_name = "forge:test:group:" + uuid4().hex
+    client = GuardedRedis(get_settings(), stream_name, group_name, pytestconfig.getoption("--forge-mode"))
     try:
         await client.ping()
-    except Exception:
+        yield client
+    finally:
         await client.aclose()
-        pytest.skip("Redis is not reachable")
 
-    yield client
-    await client.aclose()
 
 
 @pytest_asyncio.fixture
 async def redis_stream_and_group(
     real_redis_client: Redis,
 ) -> AsyncGenerator[tuple[str, str], None]:
-    stream_name = f"forge:test:stream:{uuid4().hex}"
-    group_name = f"forge:test:group:{uuid4().hex}"
+    stream_name = real_redis_client.test_stream
+    group_name = real_redis_client.test_group
 
     await real_redis_client.xgroup_create(
         name=stream_name,
@@ -392,7 +390,7 @@ async def redis_stream_and_group(
     try:
         yield stream_name, group_name
     finally:
-        await real_redis_client.delete(stream_name)
+        await cleanup_stream(real_redis_client, stream_name, real_redis_client.test_stream)
 
 
 @pytest.mark.asyncio

@@ -7,29 +7,32 @@ import pytest_asyncio
 
 from forge.db.config import get_settings
 from forge.messaging.redis_streams import RedisStreams, SchedulingEvent
+from forge_test_redis import GuardedRedis, cleanup_stream
 
 
 @pytest_asyncio.fixture
-async def redis_streams(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[RedisStreams, None]:
+async def redis_streams(monkeypatch: pytest.MonkeyPatch, pytestconfig) -> AsyncGenerator[RedisStreams, None]:
     suffix = uuid4().hex
-    monkeypatch.setenv("REDIS_STREAM_NAME", f"forge:scheduling:test:{suffix}")
-    monkeypatch.setenv("REDIS_CONSUMER_GROUP", f"scheduler-group:test:{suffix}")
+    stream_name = f"forge:scheduling:test:{suffix}"
+    group_name = f"scheduler-group:test:{suffix}"
+    with monkeypatch.context() as changes:
+        changes.setenv("REDIS_STREAM_NAME", stream_name)
+        changes.setenv("REDIS_CONSUMER_GROUP", group_name)
+        get_settings.cache_clear()
+        streams = RedisStreams()
+        try:
+            streams.client = GuardedRedis(get_settings(), stream_name, group_name, pytestconfig.getoption("--forge-mode"))
+            await streams.client.ping()
+            yield streams
+        finally:
+            try:
+                if streams.client is not None:
+                    await cleanup_stream(streams.client, stream_name, stream_name)
+            finally:
+                await streams.close()
+                get_settings.cache_clear()
     get_settings.cache_clear()
 
-    streams = RedisStreams()
-    await streams.connect()
-    if not await streams.health_check():
-        await streams.close()
-        get_settings.cache_clear()
-        pytest.skip("Redis is not reachable")
-
-    try:
-        yield streams
-    finally:
-        if streams.client is not None:
-            await streams.client.delete(get_settings().redis_stream_name)
-        await streams.close()
-        get_settings.cache_clear()
 
 
 def _event() -> SchedulingEvent:

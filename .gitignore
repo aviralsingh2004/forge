@@ -17,3 +17,6 @@ build/
 
 # Python tooling
 .python-version
+
+# Local test credentials
+.env.test

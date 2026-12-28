@@ -1,6 +1,4 @@
-import subprocess
-import sys
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -27,28 +25,13 @@ from forge.scheduler.consumer import SchedulerEventConsumer
 from forge.scheduler.processor import SchedulerEventProcessor
 from forge.scheduler.runner import SchedulerRunner
 from forge.scheduler.service import Scheduler
+from forge_test_db import validate_session
 
 
 def _database_url() -> str:
     return get_settings().async_database_url
 
 
-@pytest.fixture(scope="module")
-def migrated_database() -> Generator[str, None, None]:
-    url = _database_url()
-    sync_url = url.replace("+psycopg", "")
-    check = subprocess.run(
-        [sys.executable, "-m", "alembic", "-x", f"sqlalchemy.url={sync_url}", "current"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if check.returncode != 0:
-        pytest.skip("PostgreSQL is not reachable or Alembic is unavailable")
-
-    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
-    yield url
-    subprocess.run([sys.executable, "-m", "alembic", "downgrade", "base"], check=True)
 
 
 @pytest_asyncio.fixture
@@ -61,6 +44,7 @@ async def session(migrated_database: str) -> AsyncGenerator[AsyncSession, None]:
 
 @pytest_asyncio.fixture
 async def clean_database(session: AsyncSession) -> AsyncGenerator[None, None]:
+    await validate_session(session)
     await session.execute(delete(Reservation))
     await session.execute(delete(Assignment))
     await session.execute(delete(Attempt))
@@ -68,6 +52,7 @@ async def clean_database(session: AsyncSession) -> AsyncGenerator[None, None]:
     await session.execute(delete(Worker))
     await session.commit()
     yield
+    await validate_session(session)
     await session.execute(delete(Reservation))
     await session.execute(delete(Assignment))
     await session.execute(delete(Attempt))

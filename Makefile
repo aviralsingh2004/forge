@@ -1,4 +1,4 @@
-.PHONY: install lint format test check pre-commit-upgrade services-up services-down
+.PHONY: install lint format test test-integration test-full check pre-commit-upgrade services-up services-down
 
 install:
 	uv sync
@@ -10,7 +10,13 @@ format:
 	uv run ruff format .
 
 test:
-	uv run pytest
+	uv run --locked pytest --forge-mode=unit -m unit
+
+test-integration:
+	uv run --locked pytest --forge-mode=integration -m "not docker"
+
+test-full:
+	uv run --locked pytest --forge-mode=integration --forge-docker
 
 check: lint test
 

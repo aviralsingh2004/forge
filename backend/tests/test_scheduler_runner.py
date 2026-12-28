@@ -1,13 +1,10 @@
 import asyncio
-import subprocess
-import sys
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from redis import asyncio as aioredis
 from redis.asyncio import Redis
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -30,28 +27,14 @@ from forge.scheduler.consumer import SchedulerEventConsumer
 from forge.scheduler.processor import SchedulerEventProcessor
 from forge.scheduler.runner import SchedulerRunner
 from forge.scheduler.service import Scheduler
+from forge_test_db import validate_session
+from forge_test_redis import GuardedRedis, cleanup_stream
 
 
 def _database_url() -> str:
     return get_settings().async_database_url
 
 
-@pytest.fixture(scope="module")
-def migrated_database() -> Generator[str, None, None]:
-    url = _database_url()
-    sync_url = url.replace("+psycopg", "")
-    check = subprocess.run(
-        [sys.executable, "-m", "alembic", "-x", f"sqlalchemy.url={sync_url}", "current"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if check.returncode != 0:
-        pytest.skip("PostgreSQL is not reachable or Alembic is unavailable")
-
-    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
-    yield url
-    subprocess.run([sys.executable, "-m", "alembic", "downgrade", "base"], check=True)
 
 
 @pytest_asyncio.fixture
@@ -64,6 +47,7 @@ async def session(migrated_database: str) -> AsyncGenerator[AsyncSession, None]:
 
 @pytest_asyncio.fixture
 async def clean_database(session: AsyncSession) -> AsyncGenerator[None, None]:
+    await validate_session(session)
     await session.execute(delete(Assignment))
     await session.execute(delete(Reservation))
     await session.execute(delete(Attempt))
@@ -71,6 +55,7 @@ async def clean_database(session: AsyncSession) -> AsyncGenerator[None, None]:
     await session.execute(delete(Worker))
     await session.commit()
     yield
+    await validate_session(session)
     await session.execute(delete(Assignment))
     await session.execute(delete(Reservation))
     await session.execute(delete(Attempt))
@@ -685,17 +670,16 @@ async def test_queued_job_still_follows_existing_scheduling_path(
 
 
 @pytest_asyncio.fixture
-async def real_redis() -> AsyncGenerator[Redis, None]:
-    settings = get_settings()
-    client: Redis = aioredis.from_url(settings.redis_url, decode_responses=True)
+async def real_redis(pytestconfig) -> AsyncGenerator[Redis, None]:
+    stream_name = "forge:test:events:" + uuid4().hex
+    group_name = "forge:test:schedulers:" + uuid4().hex
+    client = GuardedRedis(get_settings(), stream_name, group_name, pytestconfig.getoption("--forge-mode"))
     try:
         await client.ping()
-    except Exception:
+        yield client
+    finally:
         await client.aclose()
-        pytest.skip("Redis is not reachable")
 
-    yield client
-    await client.aclose()
 
 
 @pytest.mark.asyncio
@@ -721,8 +705,8 @@ async def test_cross_consumer_stale_message_recovery_integration(
          - Message is no longer pending in Redis
          - Consumer A no longer owns the message
     """
-    stream_name = f"forge:test:events:{uuid4().hex}"
-    group_name = f"forge:test:schedulers:{uuid4().hex}"
+    stream_name = real_redis.test_stream
+    group_name = real_redis.test_group
 
     await real_redis.xgroup_create(
         name=stream_name,
@@ -841,4 +825,4 @@ async def test_cross_consumer_stale_message_recovery_integration(
         assert len(pending_after) == 0
 
     finally:
-        await real_redis.delete(stream_name)
+        await cleanup_stream(real_redis, stream_name, real_redis.test_stream)

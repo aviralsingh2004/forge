@@ -1,7 +1,5 @@
 import asyncio
-import subprocess
-import sys
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from unittest.mock import Mock
 from uuid import UUID, uuid4
@@ -43,6 +41,7 @@ from forge.worker.executor.docker import DockerExecutor
 from forge.worker.lifecycle import WorkerExecutionLifecycle
 from forge.worker.request_builder import ExecutionRequestBuilder
 from forge.worker.status import AttemptStatusReporter
+from forge_test_db import validate_session
 
 _original_async_client = httpx.AsyncClient
 
@@ -51,22 +50,6 @@ def _database_url() -> str:
     return get_settings().async_database_url
 
 
-@pytest.fixture(scope="module")
-def migrated_database() -> Generator[str, None, None]:
-    url = _database_url()
-    sync_url = url.replace("+psycopg", "")
-    check = subprocess.run(
-        [sys.executable, "-m", "alembic", "-x", f"sqlalchemy.url={sync_url}", "current"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if check.returncode != 0:
-        pytest.skip("PostgreSQL is not reachable or Alembic is unavailable")
-
-    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
-    yield url
-    subprocess.run([sys.executable, "-m", "alembic", "downgrade", "base"], check=True)
 
 
 @pytest_asyncio.fixture
@@ -88,6 +71,7 @@ async def clean_database(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> AsyncGenerator[None, None]:
     async with session_factory() as session:
+        await validate_session(session)
         await session.execute(delete(JobEvent))
         await session.execute(delete(WorkerHeartbeat))
         await session.execute(delete(Assignment))
@@ -98,6 +82,7 @@ async def clean_database(
         await session.commit()
     yield
     async with session_factory() as session:
+        await validate_session(session)
         await session.execute(delete(JobEvent))
         await session.execute(delete(WorkerHeartbeat))
         await session.execute(delete(Assignment))
@@ -420,9 +405,9 @@ async def test_scheduler_assignment_to_real_docker_execution_db(
     try:
         real_client = docker.from_env()
         if not real_client.ping():
-            pytest.skip("Docker daemon is not responding to ping")
+            pytest.fail("Docker daemon is not responding to ping")
     except Exception as exc:
-        pytest.skip(f"Docker daemon is not available: {exc}")
+        pytest.fail(f"Docker daemon is not available: {exc}")
 
     # Ensure alpine image is available
     image_name = "alpine:latest"
@@ -432,7 +417,7 @@ async def test_scheduler_assignment_to_real_docker_execution_db(
         try:
             real_client.images.pull(image_name)
         except Exception as exc:
-            pytest.skip(f"Could not pull {image_name}: {exc}")
+            pytest.fail(f"Could not pull {image_name}: {exc}")
 
     async with session_factory() as session:
         worker = Worker(
