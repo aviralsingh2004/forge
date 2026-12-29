@@ -835,6 +835,7 @@ def test_select_worker_tie_breaking_order() -> None:
 @pytest.mark.asyncio
 async def test_create_attempt_unit() -> None:
     session = AsyncMock(spec=AsyncSession)
+    session.execute.return_value = Mock(scalar_one=Mock(return_value=None))
     scheduler = Scheduler(session)
 
     job_id = uuid4()
@@ -988,6 +989,7 @@ def test_mark_job_assigned() -> None:
 @pytest.mark.asyncio
 async def test_schedule_job_unit() -> None:
     session = AsyncMock(spec=AsyncSession)
+    session.execute.return_value = Mock(scalar_one=Mock(return_value=None))
     scheduler = Scheduler(session)
 
     job_id = uuid4()
@@ -1072,6 +1074,7 @@ async def test_schedule_job_db_persists_all_records(
 @pytest.mark.asyncio
 async def test_schedule_job_unit_transaction_failure_does_not_commit() -> None:
     session = AsyncMock(spec=AsyncSession)
+    session.execute.return_value = Mock(scalar_one=Mock(return_value=None))
     scheduler = Scheduler(session)
 
     job = _make_job(status=JobStatus.QUEUED)
@@ -1643,6 +1646,7 @@ async def test_schedule_next_job_no_eligible_workers_db(
 @pytest.mark.asyncio
 async def test_schedule_next_job_single_eligible_worker_unit() -> None:
     session = AsyncMock(spec=AsyncSession)
+    session.execute.return_value = Mock(scalar_one=Mock(return_value=None))
     scheduler = Scheduler(session)
 
     job_id = uuid4()

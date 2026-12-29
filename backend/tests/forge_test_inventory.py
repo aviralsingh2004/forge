@@ -469,4 +469,12 @@ TESTS = {
         "test_terminal_attempt_keeps_nonterminal_assignment_unchanged",
         "test_two_reapers_serialize_and_preserve_release_time",
     ],
+    "test_attempt_numbering.py": [
+        "test_allocation_failure_rolls_back_new_attempt",
+        "test_assignment_recovery_uses_highest_attempt_number",
+        "test_attempt_number_unique_constraint",
+        "test_attempt_numbering_is_scoped_to_job",
+        "test_competing_schedulers_on_same_job_are_serialized",
+        "test_next_attempt_uses_maximum_terminal_attempt",
+    ],
 }

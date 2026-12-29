@@ -10,7 +10,7 @@ for intended architecture.
 |---|---|---|
 | 9.R1 | Bounded assignment delivery retries | Implemented and verified in the 515-test full regression. Changes remain uncommitted. |
 | 9.R2 | Worker-loss recovery and concurrency protection | Implemented and verified by isolated PostgreSQL concurrency tests and the full regression suite. Changes remain uncommitted. |
-| 9.R3 | Dynamic Attempt numbering | Pending. Creation currently hard-codes attempt number 1. |
+| 9.R3 | Dynamic Attempt numbering | Implemented and verified by isolated PostgreSQL tests and the 524-test full regression. Changes remain uncommitted. |
 | 9.R4 | Assignment lifecycle consistency | Pending. |
 | 9.R5 | Job lifecycle, retry and requeueing | Pending. Retry semantics require a decision before implementation. |
 | 9.R6 | Scheduling correctness and event recovery | Pending. |
@@ -26,7 +26,7 @@ below is a proposal unless the specification explicitly requires it.
 |---|---|---|---|---|
 | BL-01 | OFFLINE Worker heartbeats update timestamp but do not restore readiness. | Define reconnection and reconciliation before accepting work again. Late or duplicated heartbeats need an explicit policy. | 9.R7 | Decision pending |
 | BL-02 | Marking an Attempt FAILED does not prove a remote Docker container stopped. | Design execution fencing and duplicate-execution semantics before automatic retries of arbitrary workloads. Depends on Worker identity and reconciliation. | 9.R7 | Pending |
-| BL-03 | Attempt creation hard-codes number 1. | Compute a per-Job next number under the Job lock and test concurrency. Required before multiple attempts. | 9.R3 | Pending |
+| BL-03 | Attempt creation previously hard-coded number 1. | The scheduler now uses the per-Job maximum under the existing Job lock. Isolated numbering, uniqueness, rollback and concurrent-scheduler tests pass. | 9.R3 | Resolved |
 | BL-04 | Job.max_retries is stored but not enforced. | Agree whether it means additional attempts, then enforce it. Depends on numbering and safe retry/fencing policy. | 9.R5 | Decision pending |
 | BL-05 | Attempt status updates do not synchronize Job lifecycle. | Define control-plane ownership and terminal Job transitions. | 9.R5 | Pending |
 | BL-06 | Worker loss does not requeue Jobs or emit retry events. | Design bounded retry/requeue after numbering and failure semantics. Duplicate execution is a risk. | 9.R5 | Deferred |
@@ -55,7 +55,7 @@ Do not record a checkpoint as tested until the relevant tests actually pass.
 
 ## Latest verification
 
-The isolated full regression passed 515 tests with no failures, skips or
+The isolated full regression passed 524 tests with no failures, skips or
 deselections and 28 warnings. The process ran from a temporary working
 directory using the existing virtual environment and guarded test resources.
 The previously reported reaper-method and allocation-rollback blockers are
@@ -64,6 +64,8 @@ Attempt status, Assignment delivery and acknowledgement, duplicate callbacks,
 and stale allocation. Batch rollback, cancellation, terminal-state preservation,
 idempotence and the Phase 7 capacity invariant are covered.
 
+The numbering tests cover first and later Attempts, gaps, Job isolation, terminal history, rollback, uniqueness, actual Job-lock contention, and replay of the latest assignment. Six existing unit mocks were updated for the MAX query without changing their assertions.
+
 The checks do not establish that a remote Docker workload has stopped after
 heartbeat expiry. Reconnection, fencing, retry semantics, and the other gaps
-above remain open. Dynamic Attempt numbering is the next working checkpoint.
+above remain open. Assignment lifecycle consistency is the next working checkpoint.

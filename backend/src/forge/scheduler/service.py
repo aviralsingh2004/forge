@@ -173,16 +173,25 @@ class Scheduler:
         )
 
     async def create_attempt(self, job: Job, worker: Worker) -> Attempt:
+        """Create the next Attempt while the caller holds the Job row lock."""
+        result = await self.session.execute(
+            select(func.max(Attempt.attempt_number))
+            .where(Attempt.job_id == job.id)
+        )
+        max_attempt_number = result.scalar_one()
+        
+        next_attempt_number = (max_attempt_number or 0) + 1
+        
         attempt = Attempt(
             job_id=job.id,
             worker_id=worker.id,
-            attempt_number=1,
+            attempt_number=next_attempt_number,
             status=AttemptStatus.CREATED,
         )
-
+        
         self.session.add(attempt)
         await self.session.flush()
-
+        
         return attempt
 
     async def create_reservation(

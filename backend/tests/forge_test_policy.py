@@ -56,6 +56,7 @@ SAFE_TESTS = {
 }
 AUDITED_MODULES = {
     "test_attempts_integration.py",
+    "test_attempt_numbering.py",
     "test_execution_integration.py",
     "test_executor_base.py",
     "test_executor_docker.py",

@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -738,6 +738,7 @@ async def test_concurrent_scheduling_simulation_unit() -> None:
     session_a = AsyncMock(spec=AsyncSession)
     scheduler_a = Scheduler(session_a)
     session_a.get.return_value = job_a
+    session_a.execute.return_value = Mock(scalar_one=Mock(return_value=None))
     # Lock returns worker with 0 active reservations
     locked_worker_a = _make_worker(cpu_capacity=8, memory_capacity_mb=16384, reservations=[])
     locked_worker_a.id = worker_id

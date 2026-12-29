@@ -71,6 +71,7 @@ async def test_scheduling_commits_before_delivery_invoked_with_correct_args() ->
     call_order: list[str] = []
 
     mock_session = AsyncMock(spec=AsyncSession)
+    mock_session.execute.return_value = Mock(scalar_one=Mock(return_value=None))
 
     async def record_commit() -> None:
         call_order.append("db_commit")
@@ -131,6 +132,7 @@ async def test_scheduling_commits_before_delivery_invoked_with_correct_args() ->
 async def test_delivery_not_attempted_when_db_transaction_fails() -> None:
     """If database transaction commit fails, HTTP delivery must not be attempted."""
     mock_session = AsyncMock(spec=AsyncSession)
+    mock_session.execute.return_value = Mock(scalar_one=Mock(return_value=None))
     mock_session.commit.side_effect = RuntimeError("Database connection lost")
 
     delivery_client = AsyncMock(spec=AssignmentDeliveryClient)
