@@ -3,6 +3,7 @@ from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
 from redis.asyncio import Redis
@@ -826,3 +827,93 @@ async def test_cross_consumer_stale_message_recovery_integration(
 
     finally:
         await cleanup_stream(real_redis, stream_name, real_redis.test_stream)
+
+
+@pytest.mark.asyncio
+async def test_retry_exhaustion_leaves_real_redis_event_pending(
+    session: AsyncSession,
+    clean_database: None,
+    real_redis: Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("forge.scheduler.service.asyncio.sleep", AsyncMock())
+    worker = Worker(
+        id=uuid4(),
+        name="pending-retry-worker",
+        version="1",
+        status=WorkerStatus.READY,
+        cpu_capacity=4,
+        memory_capacity_mb=4096,
+        gpu_capacity=0,
+        capabilities=["python"],
+        address="http://worker:8001",
+    )
+    job = Job(
+        id=uuid4(),
+        name="pending-retry-job",
+        image="python:3.12",
+        command=["python"],
+        cpu_required=1,
+        memory_required_mb=128,
+        gpu_required=0,
+        required_capabilities=["python"],
+        status=JobStatus.QUEUED,
+    )
+    session.add_all([worker, job])
+    await session.commit()
+    assignment = await Scheduler(session).schedule_job(job, worker)
+    stream, group = real_redis.test_stream, real_redis.test_group
+    try:
+        await real_redis.xgroup_create(stream, group, id="0", mkstream=True)
+        message_id = await real_redis.xadd(
+            stream, {"event_type": "JOB_CREATED", "job_id": str(job.id)}
+        )
+        consumer = SchedulerEventConsumer(real_redis, stream, group, "retry-consumer", 0)
+        events = await consumer.consume(count=1)
+        assert events[0][0] == message_id
+        client = AsyncMock()
+        client.deliver.side_effect = httpx.ReadTimeout("offline")
+        scheduler = Scheduler(
+            session, delivery_client=client, delivery_max_retries=2, delivery_retry_delay_seconds=0
+        )
+        scheduler.reap_expired_workers = AsyncMock(return_value=[])
+        runner = SchedulerRunner(consumer, SchedulerEventProcessor(scheduler))
+        with pytest.raises(httpx.ReadTimeout):
+            await runner.run_once()
+        pending = await real_redis.xpending_range(stream, group, min="-", max="+", count=10)
+        assert [item["message_id"] for item in pending] == [message_id]
+        assert client.deliver.await_count == 3
+        assert all(
+            entry.args == (worker.address, assignment.id)
+            for entry in client.deliver.await_args_list
+        )
+        attempts = list(
+            (await session.execute(select(Attempt).where(Attempt.job_id == job.id))).scalars()
+        )
+        assert len(attempts) == 1
+        assert (
+            len(
+                list(
+                    (
+                        await session.execute(
+                            select(Reservation).where(Reservation.attempt_id == attempts[0].id)
+                        )
+                    ).scalars()
+                )
+            )
+            == 1
+        )
+        assert (
+            len(
+                list(
+                    (
+                        await session.execute(
+                            select(Assignment).where(Assignment.attempt_id == attempts[0].id)
+                        )
+                    ).scalars()
+                )
+            )
+            == 1
+        )
+    finally:
+        await cleanup_stream(real_redis, stream, stream)

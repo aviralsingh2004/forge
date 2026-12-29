@@ -1,6 +1,9 @@
+import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
@@ -18,8 +21,26 @@ from forge.db.models import (
     Worker,
     WorkerStatus,
 )
+from forge.scheduler.config import validate_delivery_retry
 from forge.scheduler.delivery import AssignmentDeliveryClient
 
+logger = logging.getLogger(__name__)
+
+_TERMINAL_ATTEMPT_STATUSES = frozenset(
+    {
+        AttemptStatus.SUCCEEDED,
+        AttemptStatus.FAILED,
+        AttemptStatus.CANCELLED,
+    }
+)
+
+_TERMINAL_ASSIGNMENT_STATUSES = frozenset(
+    {
+        AssignmentStatus.COMPLETED,
+        AssignmentStatus.FAILED,
+        AssignmentStatus.CANCELLED,
+    }
+)
 
 class Scheduler:
     def __init__(
@@ -27,10 +48,43 @@ class Scheduler:
         session: AsyncSession,
         heartbeat_timeout_seconds: int = 30,
         delivery_client: AssignmentDeliveryClient | None = None,
+        delivery_max_retries: int = 3,
+        delivery_retry_delay_seconds: float = 1.0,
     ) -> None:
+        validate_delivery_retry(delivery_max_retries, delivery_retry_delay_seconds)
         self.session = session
         self.heartbeat_timeout_seconds = heartbeat_timeout_seconds
         self.delivery_client = delivery_client
+        self.delivery_max_retries = delivery_max_retries
+        self.delivery_retry_delay_seconds = delivery_retry_delay_seconds
+
+    async def deliver_with_retry(
+        self, worker_address: str | None, assignment_id: UUID, worker_id: UUID
+    ) -> None:
+        if self.delivery_client is None:
+            return
+        for attempt in range(1, self.delivery_max_retries + 2):
+            try:
+                await self.delivery_client.deliver(worker_address, assignment_id)
+                return
+            except httpx.TransportError as exc:
+                if attempt > self.delivery_max_retries:
+                    logger.warning(
+                        "Assignment %s worker %s delivery exhausted at attempt %d (%s)",
+                        assignment_id,
+                        worker_id,
+                        attempt,
+                        type(exc).__name__,
+                    )
+                    raise
+                logger.warning(
+                    "Assignment %s worker %s delivery attempt %d failed (%s); retrying",
+                    assignment_id,
+                    worker_id,
+                    attempt,
+                    type(exc).__name__,
+                )
+                await asyncio.sleep(self.delivery_retry_delay_seconds)
 
     async def get_next_job(self) -> Job | None:
         result = await self.session.execute(
@@ -191,60 +245,75 @@ class Scheduler:
         )
 
     async def schedule_job(self, job: Job, worker: Worker) -> Assignment:
-        # Lock in a consistent order: Worker -> Job
-        locked_worker = await self.lock_worker(worker)
+        try:
+            # Lock in a consistent order: Worker -> Job
+            locked_worker = await self.lock_worker(worker)
 
-        locked_job = await self.session.get(
-            Job,
-            job.id,
-            with_for_update=True,
-            populate_existing=True,
-        )
+            if locked_worker.status != WorkerStatus.READY:
+                raise ValueError("Worker is no longer ready")
 
-        if locked_job is None:
-            raise ValueError("Job not found")
+            locked_job = await self.session.get(
+                Job,
+                job.id,
+                with_for_update=True,
+                populate_existing=True,
+            )
 
-        if locked_job.status != JobStatus.QUEUED:
-            raise ValueError("Job is no longer queued")
+            if locked_job is None:
+                raise ValueError("Job not found")
 
-        # Recalculate from active reservations after acquiring the Worker lock.
-        if not self.validate_worker_resources(locked_job, locked_worker):
-            raise ValueError("Worker no longer has sufficient resources")
+            if locked_job.status != JobStatus.QUEUED:
+                raise ValueError("Job is no longer queued")
 
-        attempt = await self.create_attempt(
-            locked_job,
-            locked_worker,
-        )
+            if not self.validate_worker_resources(
+                locked_job,
+                locked_worker,
+            ):
+                raise ValueError(
+                    "Worker no longer has sufficient resources"
+                )
 
-        await self.create_reservation(
-            locked_job,
-            locked_worker,
-            attempt,
-        )
+            attempt = await self.create_attempt(
+                locked_job,
+                locked_worker,
+            )
 
-        assignment = await self.create_assignment(
-            attempt,
-            locked_worker,
-        )
+            await self.create_reservation(
+                locked_job,
+                locked_worker,
+                attempt,
+            )
 
-        self.mark_job_assigned(locked_job)
+            assignment = await self.create_assignment(
+                attempt,
+                locked_worker,
+            )
 
-        job_event = JobEvent(
-            job_id=locked_job.id,
-            attempt_id=attempt.id,
-            event_type="JOB_ASSIGNED",
-        )
-        self.session.add(job_event)
+            self.mark_job_assigned(locked_job)
 
-        worker_address = locked_worker.address
-        assignment_id = assignment.id
+            job_event = JobEvent(
+                job_id=locked_job.id,
+                attempt_id=attempt.id,
+                event_type="JOB_ASSIGNED",
+            )
 
-        await self.session.commit()
+            self.session.add(job_event)
+
+            worker_address = locked_worker.address
+            assignment_id = assignment.id
+            worker_id = locked_worker.id
+
+            await self.session.commit()
+
+        except (Exception, asyncio.CancelledError):
+            await self.session.rollback()
+            raise
 
         if self.delivery_client is not None:
-            await self.delivery_client.deliver(
+            await self.deliver_with_retry(
                 worker_address,
                 assignment_id,
+                worker_id,
             )
 
         return assignment
@@ -308,9 +377,8 @@ class Scheduler:
                     )
                     assignment_id = existing_assignment.id
                     if self.delivery_client is not None:
-                        await self.delivery_client.deliver(
-                            worker_address,
-                            assignment_id,
+                        await self.deliver_with_retry(
+                            worker_address, assignment_id, existing_assignment.worker_id
                         )
                 return existing_assignment
             return None
@@ -335,49 +403,103 @@ class Scheduler:
         now: datetime | None = None,
         timeout_seconds: int | None = None,
     ) -> list[Worker]:
-        """Detect workers whose heartbeat has expired, mark them OFFLINE, and release their ACTIVE reservations.
+        """Recover expired workers and their unfinished execution records."""
 
-        Returns:
-            list[Worker] — list of expired Worker instances that were reaped.
-        """
         current_time = now if now is not None else datetime.now(UTC)
+
         timeout = (
             timeout_seconds
             if timeout_seconds is not None
             else self.heartbeat_timeout_seconds
         )
+
         cutoff = current_time - timedelta(seconds=timeout)
 
-        result = await self.session.execute(
-            select(Worker)
-            .where(
-                Worker.status != WorkerStatus.OFFLINE,
-                func.coalesce(Worker.last_heartbeat_at, Worker.created_at) < cutoff,
-            )
-            .with_for_update()
-        )
-        expired_workers = list(result.scalars().all())
-
-        if not expired_workers:
-            return []
-
-        for worker in expired_workers:
-            worker.status = WorkerStatus.OFFLINE
-
-            res_result = await self.session.execute(
-                select(Reservation).where(
-                    Reservation.worker_id == worker.id,
-                    Reservation.status == ReservationStatus.ACTIVE,
-                )
-            )
-            active_reservations = list(res_result.scalars().all())
-            for reservation in active_reservations:
-                reservation.status = ReservationStatus.RELEASED
-                reservation.released_at = current_time
-
         try:
+            result = await self.session.execute(
+                select(Worker)
+                .where(
+                    Worker.status != WorkerStatus.OFFLINE,
+                    func.coalesce(
+                        Worker.last_heartbeat_at,
+                        Worker.created_at,
+                    ) < cutoff,
+                )
+                .order_by(Worker.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+
+            expired_workers = list(result.scalars().all())
+
+            for worker in expired_workers:
+                worker.status = WorkerStatus.OFFLINE
+
+                attempt_result = await self.session.execute(
+                    select(Attempt)
+                    .where(
+                        Attempt.worker_id == worker.id,
+                        Attempt.status.not_in(
+                            _TERMINAL_ATTEMPT_STATUSES
+                        ),
+                    )
+                    .order_by(Attempt.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+
+                non_terminal_attempts = list(
+                    attempt_result.scalars().all()
+                )
+
+                for attempt in non_terminal_attempts:
+                    attempt.status = AttemptStatus.FAILED
+                    attempt.finished_at = current_time
+
+                attempt_ids = [
+                    attempt.id for attempt in non_terminal_attempts
+                ]
+
+                if attempt_ids:
+                    assignment_result = await self.session.execute(
+                        select(Assignment)
+                        .where(
+                            Assignment.attempt_id.in_(attempt_ids),
+                            Assignment.worker_id == worker.id,
+                            Assignment.status.not_in(
+                                _TERMINAL_ASSIGNMENT_STATUSES
+                            ),
+                        )
+                        .order_by(Assignment.id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+
+                    for assignment in assignment_result.scalars().all():
+                        assignment.status = AssignmentStatus.FAILED
+
+                res_result = await self.session.execute(
+                    select(Reservation)
+                    .where(
+                        Reservation.worker_id == worker.id,
+                        Reservation.status == ReservationStatus.ACTIVE,
+                    )
+                    .order_by(Reservation.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+
+                active_reservations = list(
+                    res_result.scalars().all()
+                )
+
+                for reservation in active_reservations:
+                    reservation.status = ReservationStatus.RELEASED
+                    reservation.released_at = current_time
+
             await self.session.commit()
-        except Exception:
+
+        except (Exception, asyncio.CancelledError):
             await self.session.rollback()
             raise
 

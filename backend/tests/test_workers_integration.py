@@ -802,3 +802,37 @@ async def test_acknowledge_assignment_requires_delivered_state(
     assert persisted_assignment is not None
     assert persisted_assignment.status == assignment_status
     assert persisted_assignment.acknowledged_at == original_acknowledged_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [AssignmentStatus.CREATED, AssignmentStatus.DELIVERED])
+async def test_offline_worker_rejects_assignment_transition(
+    clean_database: None,
+    initial: AssignmentStatus,
+) -> None:
+    worker, _, assignment = await _persist_assignment(status=initial)
+    original_delivered = assignment.delivered_at
+    async with AsyncSessionFactory() as db:
+        persisted_worker = await db.get(Worker, worker.id)
+        persisted_worker.status = WorkerStatus.OFFLINE
+        await db.commit()
+    app.dependency_overrides[get_session] = _session_override
+    try:
+        with TestClient(app) as client:
+            if initial == AssignmentStatus.CREATED:
+                response = client.post(
+                    f"/api/v1/workers/{worker.id}/assignments",
+                    json={"assignment_id": str(assignment.id)},
+                )
+            else:
+                response = client.post(
+                    f"/api/v1/workers/{worker.id}/assignments/{assignment.id}/acknowledge"
+                )
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 409
+    async with AsyncSessionFactory() as fresh:
+        saved = await fresh.get(Assignment, assignment.id)
+        assert saved.status == initial
+        assert saved.delivered_at == original_delivered
+        assert saved.acknowledged_at is None

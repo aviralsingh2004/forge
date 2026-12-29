@@ -651,3 +651,106 @@ async def test_recovered_assigned_job_db_integration_redelivers_without_duplicat
 
     assignments_after = list((await session.execute(select(Assignment).where(Assignment.attempt_id == existing_attempt.id))).scalars())
     assert len(assignments_after) == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_delivery_and_replay_preserve_database_entities(
+    session: AsyncSession, clean_database: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleep = AsyncMock()
+    monkeypatch.setattr("forge.scheduler.service.asyncio.sleep", sleep)
+    worker = Worker(
+        id=uuid4(),
+        name="retry-worker",
+        version="1",
+        status=WorkerStatus.READY,
+        cpu_capacity=4,
+        memory_capacity_mb=4096,
+        gpu_capacity=0,
+        capabilities=["python"],
+        address="http://worker:8001",
+    )
+    job = Job(
+        id=uuid4(),
+        name="retry-job",
+        image="python:3.12",
+        command=["python"],
+        cpu_required=1,
+        memory_required_mb=128,
+        gpu_required=0,
+        required_capabilities=["python"],
+        status=JobStatus.QUEUED,
+    )
+    session.add_all([worker, job])
+    await session.commit()
+    observations = []
+
+    async def deliver(address, assignment_id):
+        observations.append((address, assignment_id, session.in_transaction()))
+        if len(observations) <= 2:
+            raise httpx.ConnectError("temporary")
+
+    client = Mock(deliver=AsyncMock(side_effect=deliver))
+    scheduler = Scheduler(
+        session, delivery_client=client, delivery_max_retries=2, delivery_retry_delay_seconds=0
+    )
+    assignment = await scheduler.schedule_job(job, worker)
+    assert len(observations) == 3
+    assert all(entry == ("http://worker:8001", assignment.id, False) for entry in observations)
+    assert sleep.await_count == 2
+
+    attempts = list(
+        (await session.execute(select(Attempt).where(Attempt.job_id == job.id))).scalars()
+    )
+    reservations = list(
+        (
+            await session.execute(
+                select(Reservation).where(Reservation.attempt_id == attempts[0].id)
+            )
+        ).scalars()
+    )
+    assignments = list(
+        (
+            await session.execute(select(Assignment).where(Assignment.attempt_id == attempts[0].id))
+        ).scalars()
+    )
+    assert len(attempts) == len(reservations) == len(assignments) == 1
+
+    client.deliver.side_effect = [httpx.ReadTimeout("temporary"), None]
+    client.deliver.reset_mock()
+    replayed = await scheduler.schedule_event_job(job.id)
+    assert replayed.id == assignment.id
+    assert [entry.args for entry in client.deliver.await_args_list] == [
+        (worker.address, assignment.id),
+        (worker.address, assignment.id),
+    ]
+    assert (
+        len(
+            list((await session.execute(select(Attempt).where(Attempt.job_id == job.id))).scalars())
+        )
+        == 1
+    )
+    assert (
+        len(
+            list(
+                (
+                    await session.execute(
+                        select(Reservation).where(Reservation.attempt_id == attempts[0].id)
+                    )
+                ).scalars()
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            list(
+                (
+                    await session.execute(
+                        select(Assignment).where(Assignment.attempt_id == attempts[0].id)
+                    )
+                ).scalars()
+            )
+        )
+        == 1
+    )

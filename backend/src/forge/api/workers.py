@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -15,11 +16,66 @@ from forge.api.schemas.workers import (
     WorkerRegister,
     WorkerResponse,
 )
-from forge.db.models import Assignment, AssignmentStatus, Attempt, Worker, WorkerHeartbeat
+from forge.db.models import (
+    Assignment,
+    AssignmentStatus,
+    Attempt,
+    Worker,
+    WorkerHeartbeat,
+    WorkerStatus,
+)
 from forge.db.session import get_session
 
 router = APIRouter(prefix="/api/v1/workers", tags=["workers"])
 
+async def _lock_worker_and_assignment(
+    session: AsyncSession,
+    worker_id: UUID,
+    assignment_id: UUID,
+) -> Assignment:
+    result = await session.execute(
+        select(Worker)
+        .where(Worker.id == worker_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+    worker = result.scalar_one_or_none()
+
+    if worker is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Worker not found",
+        )
+
+    result = await session.execute(
+        select(Assignment)
+        .where(Assignment.id == assignment_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+    assignment = result.scalar_one_or_none()
+
+    if assignment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assignment not found",
+        )
+
+    if assignment.worker_id != worker.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Assignment does not belong to worker",
+        )
+
+    if worker.status == WorkerStatus.OFFLINE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Worker is offline",
+        )
+
+    return assignment
 
 @router.post("/register", response_model=WorkerResponse, status_code=status.HTTP_201_CREATED)
 async def register_worker(
@@ -50,34 +106,48 @@ async def worker_heartbeat(
     heartbeat_data: WorkerHeartbeatRequest,
     session: AsyncSession = Depends(get_session),
 ) -> WorkerHeartbeatResponse:
-    result = await session.execute(select(Worker).where(Worker.id == worker_id))
-    worker = result.scalar_one_or_none()
-
-    if worker is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Worker not found",
-        )
-    heartbeat_time = datetime.now(UTC)
-    worker.last_heartbeat_at = heartbeat_time
-    heartbeat = WorkerHeartbeat(
-        worker_id=worker.id,
-        timestamp=heartbeat_time,
-        cpu_usage=heartbeat_data.cpu_usage,
-        memory_usage_mb=heartbeat_data.memory_usage_mb,
-        gpu_usage=heartbeat_data.gpu_usage,
-        running_attempts=[str(attempt_id) for attempt_id in heartbeat_data.running_attempts],
-    )
-
-    session.add(heartbeat)
-
     try:
+        result = await session.execute(
+            select(Worker)
+            .where(Worker.id == worker_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        worker = result.scalar_one_or_none()
+
+        if worker is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Worker not found",
+            )
+
+        heartbeat_time = datetime.now(UTC)
+
+        worker.last_heartbeat_at = heartbeat_time
+
+        heartbeat = WorkerHeartbeat(
+            worker_id=worker.id,
+            timestamp=heartbeat_time,
+            cpu_usage=heartbeat_data.cpu_usage,
+            memory_usage_mb=heartbeat_data.memory_usage_mb,
+            gpu_usage=heartbeat_data.gpu_usage,
+            running_attempts=[
+                str(attempt_id)
+                for attempt_id in heartbeat_data.running_attempts
+            ],
+        )
+
+        session.add(heartbeat)
+
         await session.commit()
-    except Exception:
+
+    except (Exception, asyncio.CancelledError):
         await session.rollback()
         raise
+
     return WorkerHeartbeatResponse(
-        worker_id=worker.id,
+        worker_id=worker_id,
         timestamp=heartbeat_time,
     )
 
@@ -88,39 +158,25 @@ async def deliver_assignment(
     assignment_data: AssignmentRequest,
     session: AsyncSession = Depends(get_session),
 ) -> AssignmentResponse:
-    result = await session.execute(select(Worker).where(Worker.id == worker_id))
-    worker = result.scalar_one_or_none()
-
-    if worker is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Worker not found",
-        )
-    result = await session.execute(
-        select(Assignment).where(Assignment.id == assignment_data.assignment_id)
-    )
-    assignment = result.scalar_one_or_none()
-    if assignment is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Assignment not found",
-        )
-    if assignment.worker_id != worker.id:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Assignment does not belong to worker",
-        )
-    if assignment.status != AssignmentStatus.CREATED:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Assignment is not in CREATED state",
-        )
-    assignment.status = AssignmentStatus.DELIVERED
-    assignment.delivered_at = datetime.now(UTC)
-
     try:
+        assignment = await _lock_worker_and_assignment(
+            session=session,
+            worker_id=worker_id,
+            assignment_id=assignment_data.assignment_id,
+        )
+
+        if assignment.status != AssignmentStatus.CREATED:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Assignment is not in CREATED state",
+            )
+
+        assignment.status = AssignmentStatus.DELIVERED
+        assignment.delivered_at = datetime.now(UTC)
+
         await session.commit()
-    except Exception:
+
+    except (Exception, asyncio.CancelledError):
         await session.rollback()
         raise
 
@@ -189,40 +245,25 @@ async def acknowledge_assignment(
     assignment_id: UUID,
     session: AsyncSession = Depends(get_session),
 ) -> AssignmentResponse:
-    result = await session.execute(select(Worker).where(Worker.id == worker_id))
-    worker = result.scalar_one_or_none()
-
-    if worker is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Worker not found",
-        )
-
-    result = await session.execute(select(Assignment).where(Assignment.id == assignment_id))
-    assignment = result.scalar_one_or_none()
-
-    if assignment is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Assignment not found",
-        )
-    if assignment.worker_id != worker.id:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Assignment does not belong to worker",
-        )
-    if assignment.status != AssignmentStatus.DELIVERED:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Assignment is not in DELIVERED state",
-        )
-
-    assignment.status = AssignmentStatus.ACKNOWLEDGED
-    assignment.acknowledged_at = datetime.now(UTC)
-
     try:
+        assignment = await _lock_worker_and_assignment(
+            session=session,
+            worker_id=worker_id,
+            assignment_id=assignment_id,
+        )
+
+        if assignment.status != AssignmentStatus.DELIVERED:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Assignment is not in DELIVERED state",
+            )
+
+        assignment.status = AssignmentStatus.ACKNOWLEDGED
+        assignment.acknowledged_at = datetime.now(UTC)
+
         await session.commit()
-    except Exception:
+
+    except (Exception, asyncio.CancelledError):
         await session.rollback()
         raise
 

@@ -127,3 +127,15 @@ $$\text{Score} = (\text{Available CPU} - \text{job.cpu\_required},\, \text{Avail
   - HTTP push delivery of assignments to worker nodes (`POST /assignments`).
   - Phase 7 failure recovery (lease expiration, stale reservation reaping, worker heartbeat timeouts).
 
+
+
+## Assignment delivery retries
+
+The Scheduler makes one initial HTTP delivery attempt and retries HTTPX transport
+errors up to `FORGE_SCHEDULER_DELIVERY_MAX_RETRIES` additional times (default
+3), waiting `FORGE_SCHEDULER_DELIVERY_RETRY_DELAY_SECONDS` seconds between
+attempts (default 1.0). Both values must be non-negative, and the delay must be
+finite. A zero retry count gives one attempt; a zero delay is allowed. HTTP
+status errors and invalid addresses are not retried. The same assignment and
+worker address are used for each attempt. The bound applies per invocation,
+so Redis event replay may cause a later invocation.

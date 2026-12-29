@@ -1334,6 +1334,7 @@ async def test_schedule_job_raises_when_job_not_found_unit() -> None:
     job.id = uuid4()
     worker = _make_worker()
     worker.id = uuid4()
+    scheduler.lock_worker = AsyncMock(return_value=worker)
 
     session.get.return_value = None
 
@@ -1353,6 +1354,7 @@ async def test_schedule_job_rechecks_job_queued_unit() -> None:
     job.id = uuid4()
     worker = _make_worker()
     worker.id = uuid4()
+    scheduler.lock_worker = AsyncMock(return_value=worker)
 
     session.get.return_value = job
 

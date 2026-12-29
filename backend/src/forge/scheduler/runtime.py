@@ -24,6 +24,8 @@ def create_scheduler(
         session=session,
         heartbeat_timeout_seconds=config.worker_heartbeat_timeout_seconds,
         delivery_client=delivery_client,
+        delivery_max_retries=config.delivery_max_retries,
+        delivery_retry_delay_seconds=config.delivery_retry_delay_seconds,
     )
 
     consumer = SchedulerEventConsumer(

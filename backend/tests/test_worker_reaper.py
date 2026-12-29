@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 from forge.db.config import get_settings
 from forge.db.models import (
     Assignment,
+    AssignmentStatus,
     Attempt,
     AttemptStatus,
     Job,
@@ -641,3 +642,110 @@ async def test_runner_run_once_invokes_reaper(
     refreshed = await session.get(Worker, worker.id)
     assert refreshed is not None
     assert refreshed.status == WorkerStatus.OFFLINE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "attempt_status",
+    [AttemptStatus.CREATED, AttemptStatus.ASSIGNED, AttemptStatus.STARTING, AttemptStatus.RUNNING],
+)
+@pytest.mark.parametrize(
+    "assignment_status",
+    [AssignmentStatus.CREATED, AssignmentStatus.DELIVERED, AssignmentStatus.ACKNOWLEDGED],
+)
+async def test_worker_loss_fails_nonterminal_attempt_and_assignment(
+    session: AsyncSession,
+    clean_database: None,
+    attempt_status,
+    assignment_status,
+) -> None:
+    now = datetime.now(UTC)
+    worker = await _create_worker(session, last_heartbeat_at=now - timedelta(seconds=60))
+    attempt, reservation = await _create_reservation(session, worker)
+    attempt.status = attempt_status
+    assignment = Assignment(
+        id=uuid4(), attempt_id=attempt.id, worker_id=worker.id, status=assignment_status
+    )
+    session.add(assignment)
+    await session.commit()
+    attempt_id, assignment_id, reservation_id, job_id = (
+        attempt.id,
+        assignment.id,
+        reservation.id,
+        attempt.job_id,
+    )
+
+    await Scheduler(session).reap_expired_workers(now=now)
+    engine = create_async_engine(_database_url())
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as fresh:
+            saved_attempt = await fresh.get(Attempt, attempt_id)
+            saved_assignment = await fresh.get(Assignment, assignment_id)
+            saved_reservation = await fresh.get(Reservation, reservation_id)
+            saved_job = await fresh.get(Job, job_id)
+            assert saved_attempt.status == AttemptStatus.FAILED
+            assert saved_attempt.finished_at == now
+            assert saved_assignment.status == AssignmentStatus.FAILED
+            assert saved_reservation.status == ReservationStatus.RELEASED
+            assert saved_reservation.released_at == now
+            assert saved_job.status == JobStatus.QUEUED
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal", [AttemptStatus.SUCCEEDED, AttemptStatus.FAILED, AttemptStatus.CANCELLED]
+)
+async def test_worker_loss_preserves_terminal_attempt_and_assignment(
+    session: AsyncSession,
+    clean_database: None,
+    terminal,
+) -> None:
+    now = datetime.now(UTC)
+    finished = now - timedelta(minutes=1)
+    worker = await _create_worker(session, last_heartbeat_at=now - timedelta(seconds=60))
+    attempt, reservation = await _create_reservation(session, worker)
+    attempt.status = terminal
+    attempt.finished_at = finished
+    attempt.exit_code = 23
+    attempt.error_message = "existing"
+    assignment = Assignment(
+        id=uuid4(),
+        attempt_id=attempt.id,
+        worker_id=worker.id,
+        status=AssignmentStatus.COMPLETED,
+        completed_at=finished,
+    )
+    session.add(assignment)
+    await session.commit()
+    attempt_id, assignment_id = attempt.id, assignment.id
+
+    await Scheduler(session).reap_expired_workers(now=now)
+    engine = create_async_engine(_database_url())
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as fresh:
+            saved_attempt = await fresh.get(Attempt, attempt_id)
+            saved_assignment = await fresh.get(Assignment, assignment_id)
+            assert (
+                saved_attempt.status,
+                saved_attempt.finished_at,
+                saved_attempt.exit_code,
+                saved_attempt.error_message,
+            ) == (terminal, finished, 23, "existing")
+            assert (saved_assignment.status, saved_assignment.completed_at) == (
+                AssignmentStatus.COMPLETED,
+                finished,
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_no_expired_worker_closes_reaper_transaction(
+    session: AsyncSession,
+    clean_database: None,
+) -> None:
+    await session.rollback()
+    assert await Scheduler(session).reap_expired_workers(now=datetime.now(UTC)) == []
+    assert not session.in_transaction()

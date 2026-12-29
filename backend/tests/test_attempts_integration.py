@@ -241,3 +241,70 @@ async def test_status_update_does_not_cascade_to_related_records(clean_database:
     assert persisted_attempt.status == AttemptStatus.SUCCEEDED
     assert persisted_job.status == JobStatus.QUEUED
     assert persisted_worker.status == WorkerStatus.READY
+
+
+@pytest.mark.asyncio
+async def test_concurrent_terminal_attempt_reports_only_one_succeeds(
+    clean_database: None,
+) -> None:
+    import asyncio
+
+    from fastapi import HTTPException
+    from sqlalchemy import select, text
+
+    from forge.api.attempts import update_attempt_status
+    from forge.api.schemas.workers import AttemptStatusRequest
+
+    attempt = await _persist_attempt(AttemptStatus.RUNNING)
+    async with (
+        AsyncSessionFactory() as first,
+        AsyncSessionFactory() as second,
+        AsyncSessionFactory() as observer,
+    ):
+        first_pid = await first.scalar(text("SELECT pg_backend_pid()"))
+        second_pid = await second.scalar(text("SELECT pg_backend_pid()"))
+        await first.execute(
+            select(Attempt).where(Attempt.id == attempt.id).with_for_update()
+        )
+
+        async def second_report():
+            try:
+                await update_attempt_status(
+                    attempt.id,
+                    AttemptStatusRequest(status=AttemptStatus.FAILED, exit_code=17),
+                    second,
+                )
+                return 200
+            except HTTPException as exc:
+                return exc.status_code
+
+        task = asyncio.create_task(second_report())
+        try:
+
+            async def wait_for_database_lock():
+                while True:
+                    blockers = await observer.scalar(
+                        text("SELECT pg_blocking_pids(:pid)"), {"pid": second_pid}
+                    )
+                    if first_pid in blockers:
+                        return
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(wait_for_database_lock(), timeout=10)
+            first_result = await update_attempt_status(
+                attempt.id,
+                AttemptStatusRequest(status=AttemptStatus.SUCCEEDED, exit_code=0),
+                first,
+            )
+            assert first_result.status == AttemptStatus.SUCCEEDED
+            assert await asyncio.wait_for(task, timeout=10) == 409
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async with AsyncSessionFactory() as fresh:
+        saved = await fresh.get(Attempt, attempt.id)
+        assert saved.status == AttemptStatus.SUCCEEDED
+        assert saved.exit_code == 0
+        assert saved.finished_at is not None

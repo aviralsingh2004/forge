@@ -772,3 +772,21 @@ async def test_concurrent_scheduling_simulation_unit() -> None:
         await scheduler_b.schedule_job(job_b, candidate_worker)
 
     session_b.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rejected_offline_allocation_rolls_back_transaction(
+    session_factory: async_sessionmaker[AsyncSession],
+    clean_database: None,
+) -> None:
+    worker = _make_worker(name="offline-lock-test", status=WorkerStatus.OFFLINE)
+    job = _make_job(name="offline-lock-job", status=JobStatus.QUEUED)
+    async with session_factory() as setup:
+        setup.add_all([worker, job])
+        await setup.commit()
+    async with session_factory() as allocation:
+        saved_worker = await allocation.get(Worker, worker.id)
+        saved_job = await allocation.get(Job, job.id)
+        with pytest.raises(ValueError, match="Worker is no longer ready"):
+            await Scheduler(allocation).schedule_job(saved_job, saved_worker)
+        assert not allocation.in_transaction()
